@@ -302,6 +302,21 @@ def _agent_metadata_kwargs(**kwargs) -> dict:
     return {k: v for k, v in kwargs.items() if k in known}
 
 
+def _encode_agent_metadata(agent_metadata, physical_blocks_per_logical: int) -> bytes:
+    """Encode the handshake metadata so newer vLLM decoders can read it.
+
+    NIXL connector v18+ (vLLM main) requires ``physical_blocks_per_group``, one
+    entry per KV cache group; this vLLM's metadata may not declare it. The field is
+    added to the encoded map only when absent. Older decoders ignore unknown keys.
+    """
+    import msgspec
+
+    fields = msgspec.msgpack.decode(msgspec.msgpack.encode(agent_metadata))
+    if isinstance(fields, dict) and "physical_blocks_per_group" not in fields:
+        fields["physical_blocks_per_group"] = [int(physical_blocks_per_logical or 1)]
+    return msgspec.msgpack.encode(fields)
+
+
 def _supported_kwargs(fn, **kwargs) -> dict:
     """Return the subset of ``kwargs`` that ``fn`` accepts.
     Passing an argument a release removed raises ``TypeError`` deep in the handshake or heartbeat loop.
@@ -521,10 +536,11 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
             )
         )
         assert self.compat_hash is not None
-        encoder = msgspec.msgpack.Encoder()
         self.xfer_handshake_metadata = NixlHandshakePayload(
             compatibility_hash=self.compat_hash,
-            agent_metadata_bytes=encoder.encode(agent_metadata),
+            agent_metadata_bytes=_encode_agent_metadata(
+                agent_metadata, self._physical_blocks_per_logical_kv_block
+            ),
         )
 
         dcp = self.vllm_config.parallel_config.decode_context_parallel_size
@@ -552,10 +568,9 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
                     dcp_size=dcp,
                 )
             )
-            encoder = msgspec.msgpack.Encoder()
             self.xfer_handshake_metadata = NixlHandshakePayload(
                 compatibility_hash=self.compat_hash,
-                agent_metadata_bytes=encoder.encode(agent_meta),
+                agent_metadata_bytes=_encode_agent_metadata(agent_meta, 1),
             )
             logger.info("DCP NIXL: prefill metadata tagged with dcp_size=%d", dcp)
         else:
